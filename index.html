@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Roman Caption Studio</title>
+<style>
+:root{color-scheme:dark}body{margin:0 auto;max-width:640px;padding:12px;background:#22252a;color:#eee9df;font:15px system-ui,sans-serif}
+h1{font:600 24px Georgia,serif}canvas{display:block;max-width:100%;max-height:60vh;margin:auto;background:#000}
+button,select,input{font:inherit;min-height:42px;background:#31363d;color:inherit;border:1px solid #4a515b;border-radius:6px;padding:4px 8px}
+button.main{background:#e8b33f;color:#1b1d20;font-weight:700}button:disabled{opacity:.4}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}label{display:grid;font-size:13px}
+.w{display:grid;grid-template-columns:1fr 70px 70px;gap:4px;border-top:1px solid #444;padding:8px 0}.w input{min-width:0}.w div{grid-column:1/-1;display:flex;gap:4px;flex-wrap:wrap}.low input:first-child{border-color:#e8b33f}
+progress{width:100%}input[type=range]{width:100%}
+</style></head><body>
+<h1>Roman Caption Studio</h1>
+<input type="file" id="file" accept="video/*">
+<div class="g">
+<label>Speech model<select id="model"><option value="base">Base (faster)</option><option value="small" selected>Small (better Urdu)</option></select></label>
+<label>Main language<select id="lang"><option value="urdu">Urdu / Punjabi / mixed</option><option value="english">English</option><option value="hindi">Hindi</option><option value="">Auto detect</option></select></label>
+</div>
+<button class="main" id="go" disabled>Create captions</button> <button id="stop" disabled>Stop</button>
+<progress id="bar" max="1" value="0"></progress><p id="msg" role="status">Choose a video. The first run downloads the model, so use Wi-Fi.</p>
+<canvas id="cv" width="720" height="1280"></canvas>
+<video id="v" playsinline hidden></video>
+<input type="range" id="seek" value="0" step="0.01" max="1" aria-label="Seek">
+<button id="play">Play / pause</button>
+<div class="g" id="ctl">
+<label>Template<select id="tpl"></select></label>
+<label>Shape<select id="ratio"><option value="0">Original</option><option value="0.5625">9:16</option><option value="1.7778">16:9</option><option value="1">1:1</option></select></label>
+<label>Font<select id="font"><option>sans-serif</option><option>serif</option><option>Impact</option><option>monospace</option><option>cursive</option></select></label>
+<label>Animation<select id="anim"><option>pop</option><option>karaoke</option><option>word</option><option>fade</option><option>none</option></select></label>
+<label>Text colour<input type="color" id="color"></label><label>Highlight<input type="color" id="hi"></label>
+<label>Background colour<input type="color" id="bgc" value="#000000"></label><label>Background opacity<input type="range" id="bg" max="1" step=".05"></label>
+<label>Font size<input type="range" id="size" min="3" max="14" step=".5" value="7"></label><label>Height from top<input type="range" id="pos" min="10" max="90" value="75"></label>
+<label>Side margin<input type="range" id="margin" max="20" value="6"></label><label>Outline<input type="range" id="line" max="12"></label>
+<label>Shadow<input type="range" id="shadow" max="30"></label><label>Words per caption<input type="number" id="per" min="1" max="10" value="4"></label>
+<label>Export size<select id="res"><option value="720">720p</option><option value="1080">1080p</option></select></label>
+</div>
+<button class="main" id="exp">Export video</button> <button id="srt">Save SRT</button>
+<p id="out"></p>
+<h2>Words</h2><p>Times are in seconds. A yellow border means the word was spelled by rules, so check it.</p><div id="words"></div>
+
+<script type="text/js-worker" id="wk">
+import {pipeline} from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1';
+let asr,loaded;
+onmessage=async({data:{audio,model,lang}})=>{try{
+ if(loaded!==model){
+  const files={};
+  const load=device=>pipeline('automatic-speech-recognition',`onnx-community/whisper-${model}_timestamped`,{device,
+   dtype:device==='webgpu'?{encoder_model:'fp32',decoder_model_merged:'q4'}:'q8',
+   progress_callback:p=>{if(p.total){files[p.file]=p;const a=Object.values(files);postMessage({s:'Downloading model',p:a.reduce((n,f)=>n+f.loaded,0)/a.reduce((n,f)=>n+f.total,0)})}}});
+  const gpu=navigator.gpu&&await navigator.gpu.requestAdapter();
+  try{asr=await load(gpu?'webgpu':'wasm')}catch(e){if(!gpu)throw e;asr=await load('wasm')}
+  loaded=model;
+ }
+ // Simple energy VAD: cut at the quietest point, skip silent chunks
+ const R=16000,rms=i=>{let s=0;for(let j=i;j<i+1600&&j<audio.length;j++)s+=audio[j]**2;return Math.sqrt(s/1600)};
+ const words=[];let a=0;
+ while(a<audio.length){
+  let b=Math.min(a+28*R,audio.length);
+  if(b<audio.length){let best=1e9,at=b;for(let i=a+18*R;i<b-1600;i+=1600){const r=rms(i);if(r<best){best=r;at=i+800}}b=at}
+  let peak=0;for(let i=a;i<b;i+=1600)peak=Math.max(peak,rms(i));
+  postMessage({s:'Listening to speech',p:a/audio.length});
+  if(peak>.008){
+   const o={return_timestamps:'word',task:'transcribe'};if(lang)o.language=lang;
+   const r=await asr(audio.slice(a,b),o);
+   for(const c of r.chunks||[]){const t=c.text.trim(),s=c.timestamp[0]+a/R,e=(c.timestamp[1]??c.timestamp[0]+.3)+a/R;if(t)words.push({t,s,e})}
+  }
+  a=b;
+ }
+ postMessage({words});
+}catch(e){postMessage({err:e.message||String(e)})}};
+</script>
+
+<script>
+const $=id=>document.getElementById(id),v=$('v'),cv=$('cv'),x=cv.getContext('2d');
+let words=[],groups=[],worker,job=0,ac,dest,busy=false,endAt=null;
+const say=(m,p)=>{$('msg').textContent=m;if(p!=null)$('bar').value=p};
+
+/* Roman Urdu: word list first, then letter rules, plus spellings you correct */
+const D={};`آپ:aap کہاں:kahan جا:ja رہے:rahe رہا:raha رہی:rahi ہیں:hain ہے:hai ہوں:hoon ہو:ho تھا:tha تھی:thi تھے:thay مجھے:mujhe یہ:ye وہ:woh بات:baat سمجھ:samajh نہیں:nahi آئی:aayi آیا:aaya تم:tum نے:ne پہلے:pehle کیوں:kyun بتایا:bataya میں:mein میرا:mera میری:meri میرے:mere ہم:hum ہمارا:hamara تمہارا:tumhara آپکا:aapka اس:is ان:in کا:ka کی:ki کے:ke کو:ko سے:se پر:par تک:tak اور:aur یا:ya لیکن:lekin مگر:magar اگر:agar تو:to بھی:bhi ہی:hi کیا:kya کیسے:kaise کیسا:kaisa کب:kab کون:kaun کچھ:kuch کوئی:koi سب:sab بہت:bohat اچھا:acha اچھی:achi ٹھیک:theek ہاں:haan جی:ji اب:ab آج:aaj کل:kal ابھی:abhi پھر:phir یہاں:yahan وہاں:wahan کر:kar کرنا:karna کرنی:karni کرتا:karta کرتے:karte کرتی:karti کریں:karein کرو:karo کیا۔:kiya گیا:gaya گئی:gayi گئے:gaye ہوا:hua ہوئی:hui ہوگا:hoga دیا:diya لیا:liya دے:de لے:le دیکھ:dekh دیکھیں:dekhein سنا:suna کہا:kaha کہتے:kehte رہنا:rehna چاہیے:chahiye چاہتا:chahta سکتا:sakta سکتے:sakte سکتی:sakti لوگ:log کام:kaam گھر:ghar وقت:waqt دن:din زندگی:zindagi پاکستان:Pakistan اللہ:Allah شکریہ:shukriya السلام:Assalam علیکم:o alaikum ایک:aik دو:do تین:teen والا:wala والے:wale والی:wali ساتھ:saath لیے:liye لئے:liye بعد:baad زیادہ:zyada تھوڑا:thora ضرور:zaroor شاید:shayad کیونکہ:kyunke تاکہ:taake جب:jab جو:jo جیسے:jaise ایسے:aise ویسے:waise اپنا:apna اپنی:apni اپنے:apne ویڈیو:video دوست:dost بھائی:bhai یار:yaar`.split(/\s+/).forEach(p=>{const[u,r]=p.split(':');D[u]=r});
+D['علیکم']='alaikum';
+let mine={};try{mine=JSON.parse(localStorage.rcs||'{}')}catch(e){}
+const C={ا:'a',آ:'aa',ب:'b',پ:'p',ت:'t',ٹ:'t',ث:'s',ج:'j',چ:'ch',ح:'h',خ:'kh',د:'d',ڈ:'d',ذ:'z',ر:'r',ڑ:'r',ز:'z',ژ:'zh',س:'s',ش:'sh',ص:'s',ض:'z',ط:'t',ظ:'z',ع:'a',غ:'gh',ف:'f',ق:'q',ک:'k',گ:'g',ل:'l',م:'m',ن:'n',ں:'n',ہ:'h',ھ:'h',ۃ:'t',ء:'',ئ:'i',ؤ:'o',ی:'i',ے:'e',و:'o','َ':'a','ِ':'i','ُ':'u'};
+function roman(u){
+ const punct=(u.match(/[۔؟،!.?,]+$/)||[''])[0],core=u.slice(0,u.length-punct.length);
+ const p=punct.replace(/۔/g,'.').replace(/؟/g,'?').replace(/،/g,',');
+ if(!/[\u0600-\u06ff]/.test(core))return{r:core+p,low:false};
+ const k=mine[core]||D[core];if(k)return{r:k+p,low:false};
+ const r=[...core].map((c,i,a)=>i==0&&c=='ی'?'y':i==0&&c=='و'?'w':i==a.length-1&&c=='ہ'?'a':C[c]??'').join('');
+ return{r:r+p,low:true};
+}
+
+const T=[['Viral Bold','Impact','#ffffff','#ffe600',8,0,'pop',1],['Hormozi style','Impact','#ffffff','#2bff67',10,0,'pop',1],['MrBeast inspired','cursive','#ffffff','#ff4d3d',12,0,'pop',1],['Cinematic Minimal','serif','#f2eee6','#f2eee6',0,0,'fade'],['Podcast Premium','sans-serif','#ffffff','#ffc857',0,.7,'karaoke'],['Karaoke Highlight','sans-serif','#ffffff','#00d9ff',6,0,'karaoke'],['Word-by-Word Pop','Impact','#ffffff','#ffffff',9,0,'word',1],['Documentary','serif','#ffffff','#ffffff',2,.45,'none'],['Clean White','sans-serif','#ffffff','#ffffff',3,0,'none'],['Neon Highlight','monospace','#d9fbff','#ff3df2',4,0,'karaoke'],['Luxury Editorial','serif','#f4e4bc','#d4a73c',0,.6,'fade'],['Social Trending','sans-serif','#111111','#d6006e',0,.95,'pop']];
+T.forEach((t,i)=>$('tpl').add(new Option(t[0],i)));
+function apply(){const[n,f,c,h,l,b,an]=T[$('tpl').value];Object.entries({font:f,color:c,hi:h,line:l,bg:b,anim:an,shadow:n[0]=='N'?20:6,bgc:n[0]=='S'?'#ffffff':'#000000'}).forEach(([k,val])=>$(k).value=val)}
+$('tpl').onchange=apply;apply();
+
+function regroup(){groups=[];let g=[];words.forEach((w,i)=>{g.push(w);const n=words[i+1];if(!n||w.br||g.length>=+$('per').value||n.s-w.e>.6||/[.?!]$/.test(w.r)){groups.push(g);g=[]}})}
+$('per').onchange=regroup;
+
+function size(){
+ const vw=v.videoWidth||720,vh=v.videoHeight||1280,r=+$('ratio').value||vw/vh,q=+$('res').value;
+ const w=Math.round((r>=1?q*r:q)/2)*2,h=Math.round((r>=1?q:q/r)/2)*2;
+ if(cv.width!=w||cv.height!=h){cv.width=w;cv.height=h}
+}
+function draw(){
+ size();const W=cv.width,H=cv.height,t=v.currentTime;x.fillStyle='#000';x.fillRect(0,0,W,H);
+ if(v.videoWidth){const k=Math.min(W/v.videoWidth,H/v.videoHeight),w=v.videoWidth*k,h=v.videoHeight*k;x.drawImage(v,(W-w)/2,(H-h)/2,w,h)}
+ let g=groups.find((g,i)=>t>=g[0].s&&t<Math.min(g.at(-1).e+.3,groups[i+1]?.[0].s??1e9));
+ if(g){
+  const an=$('anim').value,up=T[$('tpl').value][7],U=Math.min(W,H),fs=U*$('size').value/100,max=W*(1-$('margin').value/50);
+  let cur=g[0];g.forEach(w=>{if(t>=w.s)cur=w});if(an=='word')g=[cur];
+  const age=t-(an=='word'?cur.s:g[0].s);
+  x.save();x.font=`700 ${fs}px ${$('font').value}`;x.textBaseline='middle';x.lineJoin='round';
+  const txt=w=>up?w.r.toUpperCase():w.r,sp=x.measureText(' ').width,lines=[[]];let lw=0;
+  g.forEach(w=>{const m=x.measureText(txt(w)).width;if(lw+m>max&&lw){lines.push([]);lw=0}lines.at(-1).push([w,m]);lw+=m+sp});
+  const cy=H*$('pos').value/100,lh=fs*1.25;x.translate(W/2,cy);
+  if(an=='pop'||an=='word'){const s=.8+.2*Math.min(1,age/.12);x.scale(s,s)}
+  if(an=='fade')x.globalAlpha=Math.max(0,Math.min(1,age/.25));
+  lines.forEach((l,i)=>{
+   const tw=l.reduce((n,a)=>n+a[1],0)+sp*(l.length-1),y=(i-(lines.length-1)/2)*lh;let px=-tw/2;
+   const a=x.globalAlpha;x.globalAlpha=a*$('bg').value;x.fillStyle=$('bgc').value;x.fillRect(px-fs*.25,y-lh/2,tw+fs*.5,lh);x.globalAlpha=a;
+   l.forEach(([w,m])=>{
+    x.shadowColor=an=='karaoke'&&$('tpl').value==9?$('hi').value:'#000';x.shadowBlur=$('shadow').value*U/720;
+    x.lineWidth=$('line').value*U/720*1.5;x.strokeStyle='#000';if(+$('line').value)x.strokeText(txt(w),px,y);
+    x.fillStyle=(w==cur&&t>=w.s)?$('hi').value:$('color').value;x.fillText(txt(w),px,y);px+=m+sp;
+   });
+  });x.restore();
+ }
+ if(!busy)$('seek').value=t;
+ if(endAt!=null&&t>=endAt){v.pause();endAt=null}
+}
+(function loop(){draw();requestAnimationFrame(loop)})();
+
+$('file').onchange=()=>{const f=$('file').files[0];if(!f)return;stop();words=[];render();v.src=URL.createObjectURL(f);v.onloadedmetadata=()=>{$('seek').max=v.duration;v.currentTime=.01;$('go').disabled=false;say(f.size>2e8||v.duration>600?'Large video: the phone may run out of memory. Trimming it first is safer.':'Ready to create captions.',0)};v.onerror=()=>say('This browser cannot play that video. Convert it to MP4 (H.264 + AAC).')};
+$('seek').oninput=()=>{v.currentTime=$('seek').value};
+$('play').onclick=()=>{endAt=null;v.paused?v.play():v.pause()};
+
+function stop(){job++;worker?.terminate();worker=null;$('stop').disabled=true;$('go').disabled=!v.src}
+$('stop').onclick=()=>{stop();say('Stopped.',0)};
+$('go').onclick=async()=>{
+ stop();const my=job;$('go').disabled=true;$('stop').disabled=false;say('Extracting audio',0);
+ try{
+  const c=new AudioContext(),b=await c.decodeAudioData(await $('file').files[0].arrayBuffer()).finally(()=>c.close());
+  const o=new OfflineAudioContext(1,Math.ceil(b.duration*16000),16000),s=o.createBufferSource();s.buffer=b;s.connect(o.destination);s.start();
+  const audio=(await o.startRendering()).getChannelData(0).slice();
+  if(my!=job)return;
+  worker=new Worker(URL.createObjectURL(new Blob([$('wk').textContent],{type:'text/javascript'})),{type:'module'});
+  const fail=m=>{stop();say('Transcription failed: '+m+'. Check your connection, or try the Base model.')};
+  worker.onerror=e=>fail(e.message||'the speech engine could not load');
+  worker.onmessage=({data:d})=>{
+   if(d.err)return fail(d.err);
+   if(d.s)return say(d.s,d.p);
+   words=d.words.map(w=>({...w,u:w.t,...roman(w.t)}));render();$('stop').disabled=true;$('go').disabled=false;
+   say(words.length?`Done: ${words.length} words. Check them below.`:'No speech was recognised in this video.',1);
+  };
+  worker.postMessage({audio,model:$('model').value,lang:$('lang').value},[audio.buffer]);
+ }catch(e){stop();say('Could not read the audio. The video may have no audio track, an unsupported codec, or be too large. '+e.message)}
+};
+
+function render(){
+ regroup();$('words').textContent='';
+ words.forEach((w,i)=>{
+  const d=document.createElement('div');d.className='w'+(w.low?' low':'');
+  d.innerHTML='<input aria-label="Word"><input type="number" step=".05" aria-label="Start"><input type="number" step=".05" aria-label="End"><div></div>';
+  const[a,s,e]=d.querySelectorAll('input');a.value=w.r;s.value=w.s.toFixed(2);e.value=w.e.toFixed(2);
+  a.onchange=()=>{w.r=a.value;w.low=false;d.classList.remove('low');if(w.u&&/[\u0600-\u06ff]/.test(w.u)){mine[w.u.replace(/[۔؟،!.?,]+$/,'')]=a.value.replace(/[.?!,]+$/,'');try{localStorage.rcs=JSON.stringify(mine)}catch(e){}}regroup()};
+  s.onchange=()=>{w.s=+s.value;regroup()};e.onchange=()=>{w.e=Math.max(+e.value,w.s+.05);regroup()};
+  const btn=(n,f)=>{const b=document.createElement('button');b.textContent=n;b.onclick=f;d.lastChild.append(b)};
+  btn('Replay',()=>{v.currentTime=w.s;endAt=w.e+.15;v.play()});
+  btn(w.br?'Join captions':'Split after',()=>{w.br=!w.br;render()});
+  if(words[i+1])btn('Merge next',()=>{const n=words[i+1];w.r+=' '+n.r;w.e=n.e;w.br=n.br;w.u='';words.splice(i+1,1);render()});
+  btn('Add after',()=>{words.splice(i+1,0,{r:'word',u:'',s:w.e,e:w.e+.3});render()});
+  btn('Delete',()=>{words.splice(i,1);render()});
+  $('words').append(d);
+ });
+}
+
+function save(blob,name,label){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.textContent=label;$('out').replaceChildren(a)}
+$('srt').onclick=()=>{if(!words.length)return say('Create captions first.');const f=s=>new Date(s*1000).toISOString().slice(11,23).replace('.',',');save(new Blob([groups.map((g,i)=>`${i+1}\n${f(g[0].s)} --> ${f(g.at(-1).e)}\n${g.map(w=>w.r).join(' ')}\n`).join('\n')]),'captions.srt','Download SRT')};
+$('exp').onclick=async()=>{
+ if(!words.length)return say('Create captions first.');
+ if(!window.MediaRecorder||!cv.captureStream)return say('This browser cannot record video. Use Android Chrome.');
+ let lock,rec;
+ const lockUI=on=>{busy=on;document.querySelectorAll('button,select,input').forEach(e=>e.disabled=on);if(!on)$('stop').disabled=true};
+ try{
+  if(!ac){ac=new AudioContext();const src=ac.createMediaElementSource(v);dest=ac.createMediaStreamDestination();src.connect(dest);src.connect(ac.destination)}
+  await ac.resume();lockUI(true);v.pause();endAt=null;
+  if(v.currentTime){await new Promise(r=>{v.onseeked=r;v.currentTime=0});v.onseeked=null}draw();
+  const type=['video/mp4;codecs=avc1.64002A,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+  rec=new MediaRecorder(new MediaStream([...cv.captureStream(30).getVideoTracks(),...dest.stream.getAudioTracks()]),{mimeType:type,videoBitsPerSecond:+$('res').value>720?8e6:5e6});
+  const parts=[];let broken=false;rec.ondataavailable=e=>parts.push(e.data);
+  const done=new Promise(r=>rec.onstop=r);
+  const hide=()=>{if(document.hidden){broken=true;v.pause();rec.state!='inactive'&&rec.stop()}};
+  document.addEventListener('visibilitychange',hide);
+  try{lock=await navigator.wakeLock?.request('screen')}catch(e){}
+  v.onended=()=>rec.stop();rec.onerror=()=>{broken=true;rec.stop()};
+  say('Exporting in real time. Keep this screen open.',0);rec.start(1000);await v.play();
+  const tick=setInterval(()=>$('bar').value=v.currentTime/v.duration,500);
+  await done;clearInterval(tick);document.removeEventListener('visibilitychange',hide);
+  if(broken)throw Error('it was interrupted');
+  const ext=type.includes('mp4')?'mp4':'webm';
+  save(new Blob(parts,{type}),'captioned.'+ext,`Download ${ext.toUpperCase()} video`);say('Export finished.',1);
+ }catch(e){if(rec&&rec.state!='inactive')rec.stop();say('Export failed: '+e.message+'. Try 720p.')}
+ finally{v.onended=null;v.pause();lock?.release();lockUI(false)}
+};
+</script></body></html>
